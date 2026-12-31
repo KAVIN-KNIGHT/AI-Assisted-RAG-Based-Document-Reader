@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useLayoutEffect, useState } from 'react';
 
 type Theme = 'dark' | 'light';
 
@@ -11,18 +11,21 @@ const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [theme, setTheme] = useState<Theme>(() => {
-    const saved = localStorage.getItem('app-theme');
-    return (saved as Theme) || 'dark';
+    try {
+      return localStorage.getItem('app-theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement;
     if (theme === 'light') {
       root.classList.add('light');
     } else {
       root.classList.remove('light');
     }
-    localStorage.setItem('app-theme', theme);
+    try { localStorage.setItem('app-theme', theme); } catch { /* Storage may be disabled. */ }
   }, [theme]);
 
   const toggleTheme = () => {

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Query, HTTPException
 from typing import List
-from app.models.schemas import DocumentInfo, DeleteDocumentsResponse
+from starlette.concurrency import run_in_threadpool
+from app.models.schemas import DocumentInfo, DeleteDocumentsResponse, validate_collection_name
 from app.services.chroma_service import chroma_service
 
 router = APIRouter(tags=["Documents"])
@@ -8,7 +9,11 @@ router = APIRouter(tags=["Documents"])
 @router.get("/documents", response_model=List[DocumentInfo])
 async def list_documents(collection: str = Query("documents", description="Collection name")):
     try:
-        raw_docs = chroma_service.list_documents(collection_name=collection)
+        collection = validate_collection_name(collection)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        raw_docs = await run_in_threadpool(chroma_service.list_documents, collection_name=collection)
         return [
             DocumentInfo(
                 name=doc["name"],
@@ -25,7 +30,11 @@ async def list_documents(collection: str = Query("documents", description="Colle
 @router.delete("/documents", response_model=DeleteDocumentsResponse)
 async def delete_documents(collection: str = Query("documents", description="Collection name")):
     try:
-        deleted_count = chroma_service.delete_all_documents(collection_name=collection)
+        collection = validate_collection_name(collection)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        deleted_count = await run_in_threadpool(chroma_service.delete_all_documents, collection_name=collection)
         return DeleteDocumentsResponse(
             message=f"Successfully deleted all {deleted_count} chunks from collection '{collection}'.",
             deleted_count=deleted_count

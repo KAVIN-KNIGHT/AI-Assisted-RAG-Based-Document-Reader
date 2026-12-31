@@ -1,28 +1,38 @@
-import re
 import io
 import logging
 from pypdf import PdfReader
 import docx
+from docx.table import Table
 
 logger = logging.getLogger(__name__)
+
+
+def docx_blocks(container) -> list[str]:
+    parts = []
+    for block in container.iter_inner_content():
+        if isinstance(block, Table):
+            parts.extend(" | ".join(cell.text.strip() for cell in row.cells) for row in block.rows)
+        elif block.text.strip():
+            parts.append(block.text)
+    return parts
 
 def clean_text(text: str) -> str:
     if not text:
         return ""
     # Normalize carriage returns and non-breaking spaces
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
-    # Replace multiple spaces while keeping double linebreaks for paragraph boundaries
-    lines = [line.strip() for line in text.split("\n")]
-    # Join non-empty lines with single newline or paragraph breaks
-    cleaned = "\n".join(line for line in lines if line)
-    return cleaned
+    paragraphs = [" ".join(line.split()) for line in text.split("\n")]
+    cleaned = "\n".join(paragraphs)
+    return "\n\n".join(part.strip() for part in cleaned.split("\n\n") if part.strip())
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
     try:
         pdf_file = io.BytesIO(file_bytes)
         reader = PdfReader(pdf_file)
         pages_text = []
-        for index, page in enumerate(reader.pages):
+        if reader.is_encrypted:
+            raise ValueError("PDF is encrypted; remove its password before uploading.")
+        for page in reader.pages:
             page_text = page.extract_text()
             if page_text:
                 pages_text.append(page_text)
@@ -35,8 +45,13 @@ def extract_text_from_docx(file_bytes: bytes) -> str:
     try:
         docx_file = io.BytesIO(file_bytes)
         document = docx.Document(docx_file)
-        paragraphs = [p.text for p in document.paragraphs if p.text.strip()]
-        return "\n\n".join(paragraphs)
+        parts = []
+        for section in document.sections:
+            parts.extend(docx_blocks(section.header))
+        parts.extend(docx_blocks(document))
+        for section in document.sections:
+            parts.extend(docx_blocks(section.footer))
+        return "\n\n".join(parts)
     except Exception as e:
         logger.error(f"Error parsing DOCX file: {e}")
         raise ValueError(f"Failed to parse DOCX: {str(e)}")

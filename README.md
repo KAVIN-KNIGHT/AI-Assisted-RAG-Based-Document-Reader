@@ -1,12 +1,12 @@
-# AI-Assisted RAG Document Reader (React + FastAPI + ChromaDB + Gemini)
+# AI-Assisted RAG Document Reader (React + FastAPI + ChromaDB + Ollama)
 
-A production-ready, high-performance RAG (Retrieval-Augmented Generation) document reader web application built with a modern **React 19 + TypeScript** frontend and a **Python FastAPI** backend powered by **ChromaDB**, **SentenceTransformers**, **LangChain**, and **Google Gemini 2.0 Flash**.
+A RAG (Retrieval-Augmented Generation) document reader with a **React 19 + TypeScript** frontend and a **Python FastAPI** backend powered by **ChromaDB**, **SentenceTransformers**, **LangChain**, and a local **Ollama Llama** model.
 
 ---
 
 ## 🌟 Features
 
-- **ChatGPT-Style Modern UI**: Glassmorphism design, dark/light themes, sleek animations (Framer Motion), and responsive layout.
+- **Focused document workspace**: Responsive layout with light and dark themes.
 - **Multi-Format Document Ingestion**: Upload PDF (`.pdf`) and Microsoft Word (`.docx`) files with drag-and-drop support and batch processing progress.
 - **Persistent Vector Store (ChromaDB)**: Replaces legacy FAISS with persistent local storage in `backend/chroma_db/` supporting HNSW similarity search and metadata tracking.
 - **Optimized Text Chunking**: Powered by LangChain's `RecursiveCharacterTextSplitter` (`chunk_size=800`, `chunk_overlap=150`) to preserve paragraph boundaries.
@@ -14,7 +14,7 @@ A production-ready, high-performance RAG (Retrieval-Augmented Generation) docume
   - Cosine similarity + **Maximum Marginal Relevance (MMR)** search for diverse context retrieval.
   - Chunk deduplication and relevance score thresholding.
   - Context reranking prior to LLM answer generation.
-- **Google Gemini 2.0 Flash Integration**: RAG answer generation with citation attribution and fallback error handling.
+- **Local Ollama Integration**: RAG answer generation with source attribution and connection error handling.
 - **Rich Chat Features**:
   - Markdown rendering with code syntax highlighting and table formatting.
   - Source chunk inspector modal displaying similarity scores (%) and text previews.
@@ -41,7 +41,7 @@ flowchart TD
         Chunker[Recursive Text Splitter]
         Embedder[SentenceTransformers Singleton]
         Chroma[(ChromaDB Persistent Store)]
-        LLM[Google Gemini 2.0 Flash Engine]
+        LLM[Local Ollama Llama Engine]
     end
 
     Dropzone -->|POST /upload| API
@@ -72,12 +72,12 @@ Ai-doc-reader/
 │   │   │   ├── chroma_service.py    # ChromaDB persistent vector manager
 │   │   │   ├── doc_parser.py        # PDF & DOCX text extractors
 │   │   │   ├── chunker.py           # Recursive text chunker
-│   │   │   └── llm_service.py       # Gemini 2.0 Flash RAG engine
+│   │   │   └── llm_service.py       # Ollama RAG engine
 │   │   └── models/
 │   │       └── schemas.py    # Pydantic data schemas
 │   ├── chroma_db/            # Persistent ChromaDB storage
 │   ├── requirements.txt      # Python dependencies
-│   └── .env                  # API keys & configuration
+│   └── .env                  # Optional local configuration
 │
 └── frontend/                 # React 19 + Vite Application
     ├── src/
@@ -92,74 +92,78 @@ Ai-doc-reader/
     │   └── utils/            # Export utilities (.md & .pdf)
     ├── package.json
     ├── vite.config.ts
-    └── tailwind.config.js
+    └── vite.config.ts
 ```
 
 ---
 
-## 🚀 Getting Started
+## Getting started on Windows (PowerShell)
 
 ### Prerequisites
 
 - **Python**: 3.10+
 - **Node.js**: 18+ and `npm`
+- **Ollama**: Installed locally
 
 ---
 
-### 1. Backend Setup (FastAPI)
+### 1. Check Ollama
 
-Navigate to the `backend/` directory:
+Open PowerShell and check whether Ollama is running and which models are installed:
 
-```bash
-cd backend
+```powershell
+ollama list
 ```
 
-Install Python dependencies:
+Ollama normally runs in the background on Windows. If `ollama list` cannot connect, start Ollama in a separate PowerShell window and leave that window open:
 
-```bash
-pip install -r requirements.txt
+```powershell
+ollama serve
 ```
 
-Create a `.env` file inside `backend/` (or update existing):
+If `ollama serve` reports that port `11434` is already in use, Ollama is already running. Skip that command and run `ollama list` again. The default model is `llama3`; if it is not listed, download it:
+
+```powershell
+ollama pull llama3
+```
+
+### 2. Start the backend
+
+Open another PowerShell window. From the project folder, install the Python packages and start FastAPI:
+
+```powershell
+cd D:\projects\Ai-doc-reader\backend
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
+```
+
+The isolated environment avoids conflicts with packages in a global or Conda user site. If your embedding model is already cached and network access is restricted, set `$env:HF_HUB_OFFLINE='1'` before starting Uvicorn. Leave the backend window open. The API is at `http://localhost:8000`, with interactive docs at `http://localhost:8000/docs`.
+
+The app defaults to `http://localhost:11434` and `llama3`. No API key or `.env` file is required. To use another local model or Ollama address, create `backend/.env` or edit the project root `.env`:
 
 ```env
-GEMINI_API_KEY=your_google_gemini_api_key_here
-GEMINI_MODEL=gemini-2.0-flash
-EMBEDDING_MODEL_NAME=sentence-transformers/all-MiniLM-L6-v2
-CHROMA_DB_DIR=backend/chroma_db
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=llama3
+OLLAMA_TIMEOUT_SECONDS=300
+OLLAMA_MAX_TOKENS=512
 ```
 
-Start the FastAPI backend server:
+### 3. Start the frontend
 
-```bash
-python -m uvicorn app.main:app --reload --port 8000
-```
+Open a third PowerShell window:
 
-The API will be live at `http://localhost:8000` (Interactive API docs at `http://localhost:8000/docs`).
-
----
-
-### 2. Frontend Setup (React + Vite)
-
-Navigate to the `frontend/` directory:
-
-```bash
-cd frontend
-```
-
-Install Node.js dependencies:
-
-```bash
-npm install --legacy-peer-deps
-```
-
-Start the Vite development server:
-
-```bash
+```powershell
+cd D:\projects\Ai-doc-reader\frontend
+npm install
 npm run dev
 ```
 
-Open `http://localhost:5173` in your web browser.
+Open the **Local** URL printed by Vite, usually `http://localhost:5173`. Add a PDF or DOCX file, then ask a question about it. Keep the backend and frontend windows open while using the app.
+
+If an answer times out, check `ollama ps`. A model shown as `100% CPU` can respond slowly, especially to long questions or large document context. The backend defaults to a 300-second Ollama timeout and limits answers to 512 tokens. These values can be changed in `.env` with `OLLAMA_TIMEOUT_SECONDS` and `OLLAMA_MAX_TOKENS`.
+
+The alternative Streamlit app can be started from the project root with `streamlit run app.py` after installing the root `requirements.txt`. It uses the same Ollama defaults and reads settings from the root `.env`.
 
 ---
 
@@ -178,6 +182,9 @@ Open `http://localhost:5173` in your web browser.
 
 ## ⚙️ Key Configuration Options
 
-- `GEMINI_API_KEY`: Google Gemini API Key (Required for AI answer generation).
+- `OLLAMA_BASE_URL`: Local Ollama server (default: `http://localhost:11434`).
+- `OLLAMA_MODEL`: Downloaded local model (default: `llama3`). No API key is needed.
+- `OLLAMA_TIMEOUT_SECONDS`: Maximum wait for an Ollama answer (default: `300`).
+- `OLLAMA_MAX_TOKENS`: Maximum answer length (default: `512`).
 - `EMBEDDING_MODEL_NAME`: HuggingFace embedding model (Default: `sentence-transformers/all-MiniLM-L6-v2`).
 - `CHUNK_SIZE` & `CHUNK_OVERLAP`: Text chunking parameters (Default: 800 characters / 150 overlap).

@@ -1,80 +1,91 @@
-import { jsPDF } from 'jspdf';
+import type { jsPDF } from 'jspdf';
 import { ChatMessage } from '../types';
 
-export const exportToMarkdown = (messages: ChatMessage[], title: string = 'RAG Document Reader Conversation') => {
+export const exportToMarkdown = (messages: ChatMessage[], title = 'Document Reader Conversation') => {
   let content = `# ${title}\n\nExported on: ${new Date().toLocaleString()}\n\n---\n\n`;
-
-  messages.forEach((msg, idx) => {
-    const roleName = msg.role === 'user' ? '👤 User' : '🤖 AI Assistant';
-    content += `### ${roleName} (${msg.timestamp})\n\n${msg.content}\n\n`;
-
-    if (msg.sources && msg.sources.length > 0) {
-      content += `**Retrieved Sources:**\n`;
-      msg.sources.forEach((src) => {
-        content += `- **${src.source}** (Similarity Score: ${(src.score * 100).toFixed(1)}%)\n  *Snippet:* ${src.snippet.replace(/\n/g, ' ')}\n`;
+  messages.forEach((message) => {
+    content += `### ${message.role === 'user' ? 'You' : 'Answer'} (${message.timestamp})\n\n${message.content}\n\n`;
+    if (message.sources?.length) {
+      content += '**Retrieved sources:**\n';
+      message.sources.forEach((source) => {
+        content += `- **${source.source}** (Section ${source.chunk_index + 1}, ${(source.score * 100).toFixed(1)}%)\n  ${source.snippet.replace(/\n/g, ' ')}\n`;
       });
-      content += `\n`;
+      content += '\n';
     }
-    content += `---\n\n`;
+    content += '---\n\n';
   });
-
-  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
+  const url = URL.createObjectURL(new Blob([content], { type: 'text/markdown;charset=utf-8' }));
   const link = document.createElement('a');
   link.href = url;
-  link.setAttribute('download', `rag-chat-export-${Date.now()}.md`);
+  link.download = `rag-chat-export-${Date.now()}.md`;
   document.body.appendChild(link);
   link.click();
-  document.body.removeChild(link);
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
 };
 
-export const exportToPDF = (messages: ChatMessage[], title: string = 'RAG Document Reader Conversation') => {
+const plainText = (value: string) => value
+  .replace(/```[^\n]*\n([\s\S]*?)```/g, '$1')
+  .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+  .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)')
+  .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+  .replace(/(\*\*|__|`)/g, '');
+
+async function loadPdfFont(doc: jsPDF) {
+  const response = await fetch(`${import.meta.env.BASE_URL}fonts/DejaVuSans.ttf`);
+  if (!response.ok) throw new Error('Could not load the PDF font.');
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  let binary = '';
+  for (let start = 0; start < bytes.length; start += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(start, start + 8192));
+  }
+  doc.addFileToVFS('DejaVuSans.ttf', btoa(binary));
+  doc.addFont('DejaVuSans.ttf', 'DejaVuSans', 'normal');
+  doc.setFont('DejaVuSans', 'normal');
+}
+
+export const exportToPDF = async (messages: ChatMessage[], title = 'Document Reader Conversation') => {
+  const { jsPDF } = await import('jspdf');
   const doc = new jsPDF();
-  let yPosition = 15;
-  const margin = 15;
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const maxLineWidth = pageWidth - margin * 2;
+  await loadPdfFont(doc);
+  const margin = 16;
+  const maxWidth = doc.internal.pageSize.getWidth() - margin * 2;
+  const bottom = doc.internal.pageSize.getHeight() - margin;
+  let y = margin;
 
-  doc.setFont('Helvetica', 'bold');
-  doc.setFontSize(16);
-  doc.text(title, margin, yPosition);
-  yPosition += 8;
-
-  doc.setFont('Helvetica', 'normal');
-  doc.setFontSize(10);
-  doc.setTextColor(100);
-  doc.text(`Exported: ${new Date().toLocaleString()}`, margin, yPosition);
-  yPosition += 12;
-
-  messages.forEach((msg) => {
-    if (yPosition > 270) {
-      doc.addPage();
-      yPosition = 15;
+  const write = (value: string, fontSize = 10, lineHeight = 5.5) => {
+    doc.setFontSize(fontSize);
+    const lines = doc.splitTextToSize(plainText(value), maxWidth) as string[];
+    for (const line of lines) {
+      if (y + lineHeight > bottom) { doc.addPage(); y = margin; }
+      doc.text(line, margin, y);
+      y += lineHeight;
     }
+  };
 
-    doc.setFont('Helvetica', 'bold');
-    doc.setFontSize(11);
-    doc.setTextColor(msg.role === 'user' ? 37 : 124, msg.role === 'user' ? 99 : 58, msg.role === 'user' ? 235 : 237);
-    const roleHeader = `${msg.role === 'user' ? 'User' : 'Assistant'} [${msg.timestamp}]`;
-    doc.text(roleHeader, margin, yPosition);
-    yPosition += 6;
+  write(title, 16, 8);
+  y += 2;
+  doc.setTextColor(95, 105, 99);
+  write(`Exported: ${new Date().toLocaleString()}`, 9, 5);
+  y += 7;
 
-    doc.setFont('Helvetica', 'normal');
-    doc.setFontSize(10);
-    doc.setTextColor(30);
-
-    const splitText = doc.splitTextToSize(msg.content, maxLineWidth);
-    splitText.forEach((line: string) => {
-      if (yPosition > 275) {
-        doc.addPage();
-        yPosition = 15;
-      }
-      doc.text(line, margin, yPosition);
-      yPosition += 5;
-    });
-
-    yPosition += 6;
+  messages.forEach((message) => {
+    if (y + 18 > bottom) { doc.addPage(); y = margin; }
+    doc.setTextColor(47, 105, 86);
+    write(`${message.role === 'user' ? 'You' : 'Answer'} · ${message.timestamp}`, 11, 7);
+    doc.setTextColor(32, 42, 39);
+    write(message.content);
+    y += 4;
+    if (message.sources?.length) {
+      doc.setTextColor(95, 105, 99);
+      write('Retrieved sources', 9, 6);
+      message.sources.forEach((source) => {
+        write(`${source.source} · Section ${source.chunk_index + 1} · ${(source.score * 100).toFixed(1)}%`, 9, 5);
+        write(source.snippet, 9, 5);
+        y += 3;
+      });
+    }
+    y += 8;
   });
-
   doc.save(`rag-chat-export-${Date.now()}.pdf`);
 };

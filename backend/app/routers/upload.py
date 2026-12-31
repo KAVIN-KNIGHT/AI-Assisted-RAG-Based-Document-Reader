@@ -1,133 +1,123 @@
 import hashlib
-import time
-import uuid
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 
-from app.models.schemas import UploadResponse, DocumentInfo
-from app.services.doc_parser import extract_document_text
-from app.services.chunker import chunker_service
-from app.services.embedding_service import embedding_service
-from app.services.chroma_service import chroma_service
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
+
 from app.config import MAX_UPLOAD_SIZE_MB
+from app.models.schemas import DocumentInfo, UploadResponse, validate_collection_name
+from app.services.chroma_service import chroma_service
+from app.services.chunker import chunker_service
+from app.services.doc_parser import extract_document_text
+from app.services.embedding_service import embedding_service
 
 logger = logging.getLogger(__name__)
-
 router = APIRouter(tags=["Upload"])
+
 
 @router.post("/upload", response_model=UploadResponse)
 async def upload_documents(
     files: List[UploadFile] = File(...),
-    collection_name: str = Form("documents")
+    collection_name: str = Form("documents"),
 ):
-    if not files:
-        raise HTTPException(status_code=400, detail="No files provided for upload.")
+    try:
+        collection_name = validate_collection_name(collection_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     documents_info: List[DocumentInfo] = []
     skipped: List[str] = []
     errors: List[str] = []
+    seen_hashes: set[str] = set()
     new_chunks_count = 0
-
-    all_chunks: List[str] = []
-    all_embeddings: List[List[float]] = []
-    all_metadatas: List[dict] = []
-    all_ids: List[str] = []
+    max_bytes = MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
     for file in files:
-        filename = file.filename
-        lower_name = filename.lower()
-        if not (lower_name.endswith(".pdf") or lower_name.endswith(".docx")):
+        filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if not filename:
+            errors.append("A file was skipped because it has no filename.")
+            await file.close()
+            continue
+        if not filename.lower().endswith((".pdf", ".docx")):
             errors.append(f"'{filename}' skipped: Only PDF and DOCX files are allowed.")
+            await file.close()
             continue
 
+        reserved_hash: str | None = None
         try:
-            content = await file.read()
+            content = await file.read(max_bytes + 1)
             size_bytes = len(content)
-            size_mb = size_bytes / (1024 * 1024)
-
-            if size_mb > MAX_UPLOAD_SIZE_MB:
-                errors.append(f"'{filename}' skipped: File size ({size_mb:.1f} MB) exceeds {MAX_UPLOAD_SIZE_MB} MB limit.")
+            if size_bytes > max_bytes:
+                errors.append(f"'{filename}' skipped: File exceeds the {MAX_UPLOAD_SIZE_MB} MB limit.")
                 continue
 
             file_hash = hashlib.sha256(content).hexdigest()
-
-            # Check if file was already indexed
-            if chroma_service.contains_file_hash(file_hash, collection_name=collection_name):
+            if file_hash in seen_hashes or not await run_in_threadpool(
+                chroma_service.reserve_file_hash, file_hash, collection_name
+            ):
                 skipped.append(f"'{filename}' was already indexed and skipped.")
                 continue
+            reserved_hash = file_hash
 
-            # Extract text
-            cleaned_text = extract_document_text(filename, content)
+            cleaned_text = await run_in_threadpool(extract_document_text, filename, content)
             if not cleaned_text.strip():
-                errors.append(f"'{filename}' skipped: No readable text extracted from document.")
+                errors.append(f"'{filename}' skipped: No readable text was found.")
                 continue
-
-            # Split text into chunks
-            chunks = chunker_service.split_text(cleaned_text)
+            chunks = await run_in_threadpool(chunker_service.split_text, cleaned_text)
             if not chunks:
-                errors.append(f"'{filename}' skipped: Document could not be divided into text chunks.")
+                errors.append(f"'{filename}' skipped: Document could not be divided into sections.")
                 continue
 
-            # Generate embeddings
-            embeddings = embedding_service.embed_texts(chunks)
-            created_at = datetime.utcnow().isoformat()
-
-            # Prepare IDs & Metadatas for Chroma
-            for idx, chunk in enumerate(chunks):
-                chunk_id = f"{file_hash}_{idx}_{uuid.uuid4().hex[:8]}"
-                metadata = {
-                    "source": filename,
-                    "file_hash": file_hash,
-                    "chunk_index": idx,
-                    "total_chunks": len(chunks),
-                    "created_at": created_at,
-                    "size_bytes": size_bytes
-                }
-                all_ids.append(chunk_id)
-                all_chunks.append(chunk)
-                all_metadatas.append(metadata)
-
-            all_embeddings.extend(embeddings)
-
-            documents_info.append(
-                DocumentInfo(
-                    name=filename,
-                    chunk_count=len(chunks),
-                    file_hash=file_hash,
-                    created_at=created_at,
-                    size_bytes=size_bytes
+            embeddings = await run_in_threadpool(embedding_service.embed_texts, chunks)
+            created_at = datetime.now(timezone.utc).isoformat()
+            metadatas = [
+                {"source": filename, "file_hash": file_hash, "chunk_index": index,
+                 "total_chunks": len(chunks), "created_at": created_at, "size_bytes": size_bytes}
+                for index in range(len(chunks))
+            ]
+            try:
+                await run_in_threadpool(
+                    chroma_service.add_chunks, chunks, embeddings, metadatas,
+                    [f"{file_hash}_{index}" for index in range(len(chunks))], collection_name
                 )
-            )
+            except Exception:
+                logger.exception("Failed to index %s", filename)
+                try:
+                    await run_in_threadpool(chroma_service.delete_file_hash, file_hash, collection_name)
+                except Exception:
+                    logger.exception("Failed to roll back partial index for %s", filename)
+                errors.append(f"'{filename}' could not be indexed. Please retry.")
+                continue
+
+            documents_info.append(DocumentInfo(
+                name=filename, chunk_count=len(chunks), file_hash=file_hash,
+                created_at=created_at, size_bytes=size_bytes,
+            ))
             new_chunks_count += len(chunks)
+            seen_hashes.add(file_hash)
+        except Exception:
+            logger.exception("Error processing %s", filename)
+            errors.append(f"'{filename}' could not be processed. Check the file and retry.")
+        finally:
+            if reserved_hash:
+                await run_in_threadpool(chroma_service.release_file_hash, reserved_hash, collection_name)
+            await file.close()
 
-        except Exception as e:
-            logger.error(f"Error processing file {filename}: {e}")
-            errors.append(f"'{filename}' processing error: {str(e)}")
+    try:
+        stats = await run_in_threadpool(chroma_service.get_stats, collection_name)
+    except Exception as exc:
+        logger.exception("Failed to read document stats after upload")
+        raise HTTPException(status_code=503, detail="Document index is unavailable.") from exc
 
-    # Add all accumulated chunks into ChromaDB
-    if all_chunks:
-        chroma_service.add_chunks(
-            chunks=all_chunks,
-            embeddings=all_embeddings,
-            metadatas=all_metadatas,
-            ids=all_ids,
-            collection_name=collection_name
-        )
-
-    stats = chroma_service.get_stats(collection_name=collection_name)
-
-    msg = f"Successfully indexed {new_chunks_count} chunk(s) from {len(documents_info)} document(s)."
+    message = f"Indexed {len(documents_info)} document(s) and {new_chunks_count} section(s)."
+    if skipped:
+        message += f" {len(skipped)} duplicate(s) skipped."
     if errors:
-        msg += f" {len(errors)} error(s) occurred."
-
+        message += f" {len(errors)} error(s)."
     return UploadResponse(
-        documents=documents_info,
-        indexed_chunks=new_chunks_count,
-        total_chunks=stats["total_chunks"],
-        total_documents=stats["total_documents"],
-        skipped=skipped,
-        errors=errors,
-        message=msg
+        documents=documents_info, indexed_chunks=new_chunks_count,
+        total_chunks=stats["total_chunks"], total_documents=stats["total_documents"],
+        skipped=skipped, errors=errors, message=message,
     )

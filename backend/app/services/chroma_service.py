@@ -1,7 +1,7 @@
 import os
-import time
 import logging
-from typing import List, Dict, Any, Optional
+from threading import Lock, RLock
+from typing import List, Dict, Any
 import numpy as np
 import chromadb
 from chromadb.config import Settings
@@ -20,15 +20,30 @@ def cosine_similarity(v1: np.ndarray, v2: np.ndarray) -> float:
 
 class ChromaService:
     _instance: 'ChromaService' = None
+    _instance_lock = Lock()
 
     def __new__(cls):
         if cls._instance is None:
-            cls._instance = super(ChromaService, cls).__new__(cls)
-            cls._instance.client = chromadb.PersistentClient(
-                path=CHROMA_DB_DIR,
-                settings=Settings(allow_reset=True, anonymized_telemetry=False)
-            )
+            with cls._instance_lock:
+                if cls._instance is None:
+                    instance = super(ChromaService, cls).__new__(cls)
+                    instance._client = None
+                    instance._client_lock = Lock()
+                    instance._write_lock = RLock()
+                    instance._reserved_hashes: set[tuple[str, str]] = set()
+                    cls._instance = instance
         return cls._instance
+
+    @property
+    def client(self):
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    self._client = chromadb.PersistentClient(
+                        path=CHROMA_DB_DIR,
+                        settings=Settings(allow_reset=True, anonymized_telemetry=False)
+                    )
+        return self._client
 
     def get_collection(self, name: str = "documents"):
         return self.client.get_or_create_collection(
@@ -41,6 +56,22 @@ class ChromaService:
         results = collection.get(where={"file_hash": file_hash}, limit=1)
         return len(results["ids"]) > 0
 
+    def delete_file_hash(self, file_hash: str, collection_name: str = "documents") -> None:
+        with self._write_lock:
+            self.get_collection(collection_name).delete(where={"file_hash": file_hash})
+
+    def reserve_file_hash(self, file_hash: str, collection_name: str = "documents") -> bool:
+        key = (collection_name, file_hash)
+        with self._write_lock:
+            if key in self._reserved_hashes or self.contains_file_hash(file_hash, collection_name):
+                return False
+            self._reserved_hashes.add(key)
+            return True
+
+    def release_file_hash(self, file_hash: str, collection_name: str = "documents") -> None:
+        with self._write_lock:
+            self._reserved_hashes.discard((collection_name, file_hash))
+
     def add_chunks(
         self,
         chunks: List[str],
@@ -51,14 +82,15 @@ class ChromaService:
     ) -> None:
         if not chunks:
             return
-        collection = self.get_collection(collection_name)
-        # Chroma expects ids, embeddings, metadatas, documents
-        collection.add(
-            ids=ids,
-            embeddings=embeddings,
-            metadatas=metadatas,
-            documents=chunks
-        )
+        with self._write_lock:
+            collection = self.get_collection(collection_name)
+            batch_size = getattr(self.client, "get_max_batch_size", lambda: 1000)()
+            for start in range(0, len(chunks), batch_size):
+                end = start + batch_size
+                collection.add(
+                    ids=ids[start:end], embeddings=embeddings[start:end],
+                    metadatas=metadatas[start:end], documents=chunks[start:end]
+                )
 
     def search_similar_chunks(
         self,
@@ -100,7 +132,8 @@ class ChromaService:
             meta = metadatas[idx]
             dist = distances[idx]
             # Chroma DB cosine space returns distance between 0 and 2
-            similarity = max(0.0, 1.0 - dist)
+            raw_similarity = max(-1.0, min(1.0, 1.0 - dist))
+            similarity = max(0.0, raw_similarity)
             
             # Filter duplicates and low scores
             snippet_key = doc.strip().lower()
@@ -112,6 +145,7 @@ class ChromaService:
                 "id": ids[idx],
                 "source": meta.get("source", "Unknown"),
                 "score": round(similarity, 4),
+                "raw_score": raw_similarity,
                 "snippet": doc,
                 "chunk_index": meta.get("chunk_index", 0),
                 "metadata": meta,
@@ -123,7 +157,6 @@ class ChromaService:
         if use_mmr and candidate_embeddings is not None and len(candidates) > top_k:
             selected = []
             unselected = list(candidates)
-            q_emb = np.array(query_embedding)
             lambda_param = 0.7  # Balance relevance vs diversity
 
             while len(selected) < top_k and unselected:
@@ -132,7 +165,7 @@ class ChromaService:
 
                 for i, cand in enumerate(unselected):
                     cand_emb = np.array(cand["embedding"])
-                    rel_score = cand["score"]
+                    rel_score = cand["raw_score"]
 
                     # Compute max similarity to already selected candidates
                     if selected:
@@ -180,26 +213,27 @@ class ChromaService:
             created_at = meta.get("created_at", "")
             size_bytes = meta.get("size_bytes", 0)
 
-            if source not in doc_map:
-                doc_map[source] = {
+            key = file_hash or f"legacy:{source}"
+            if key not in doc_map:
+                doc_map[key] = {
                     "name": source,
                     "chunk_count": 0,
                     "file_hash": file_hash,
                     "created_at": created_at,
                     "size_bytes": size_bytes
                 }
-            doc_map[source]["chunk_count"] += 1
+            doc_map[key]["chunk_count"] += 1
 
         return list(doc_map.values())
 
     def delete_all_documents(self, collection_name: str = "documents") -> int:
-        collection = self.get_collection(collection_name)
-        count = collection.count()
-        if count > 0:
-            self.client.delete_collection(name=collection_name)
-            # Recreate empty collection
-            self.get_collection(collection_name)
-        return count
+        with self._write_lock:
+            collection = self.get_collection(collection_name)
+            count = collection.count()
+            if count > 0:
+                self.client.delete_collection(name=collection_name)
+                self.get_collection(collection_name)
+            return count
 
     def get_stats(self, collection_name: str = "documents") -> Dict[str, Any]:
         collection = self.get_collection(collection_name)

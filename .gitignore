@@ -75,6 +75,8 @@ htmlcov/
 # (Ignore generated indexes)
 # ==========================
 data/vector_store/
+backend/chroma_db/
+frontend/tsconfig.tsbuildinfo
 
 # ==========================
 # Uploaded Documents

@@ -7,8 +7,10 @@ def clean_text(text: str) -> str:
     """Normalize whitespace and remove stray control characters."""
 
     text = text.replace("\x00", " ")
-    text = re.sub(r"[\t\r\f\v]+", " ", text)
-    text = re.sub(r"\s+", " ", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\t\f\v]+", " ", text)
+    text = re.sub(r"[^\S\n]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
     text = re.sub(r"\s([?.!,;:])", r"\1", text)
     return text.strip()
 

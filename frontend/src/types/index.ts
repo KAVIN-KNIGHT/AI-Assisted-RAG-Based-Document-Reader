@@ -48,7 +48,7 @@ export interface ChatResponse {
 export interface HealthResponse {
   status: string;
   embedding_model_loaded: boolean;
-  gemini_configured: boolean;
+  ollama_available: boolean;
   vector_db_connected: boolean;
   total_documents: number;
   total_chunks: number;

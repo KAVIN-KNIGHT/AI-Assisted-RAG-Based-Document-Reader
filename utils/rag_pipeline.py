@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from utils.chunking import clean_text, split_text_into_chunks
+from utils.chunking import split_text_into_chunks
 from utils.doc_reader import extract_text_from_docx
 from utils.embedding import MODEL_NAME, embed_query, embed_texts
 from utils.llm import LlmResponse, generate_answer
@@ -47,28 +47,28 @@ class RagPipeline:
         skipped: list[str] = []
         all_embeddings = []
         all_records: list[ChunkRecord] = []
+        seen_hashes: set[str] = set()
 
         for uploaded_file in uploaded_files:
-            file_size_mb = getattr(uploaded_file, "size", 0) / (1024 * 1024)
+            file_bytes = self._file_bytes(uploaded_file)
+            file_size_mb = len(file_bytes) / (1024 * 1024)
             if file_size_mb > max_upload_mb:
                 errors.append(f"{uploaded_file.name} exceeds the {max_upload_mb} MB upload limit.")
                 continue
 
-            file_bytes = self._file_bytes(uploaded_file)
             file_hash = self._file_hash(file_bytes)
 
-            if self.vector_store.contains_file_hash(file_hash):
+            if file_hash in seen_hashes or self.vector_store.contains_file_hash(file_hash):
                 skipped.append(f"{uploaded_file.name} was already indexed and was skipped.")
                 continue
 
             try:
                 raw_text = self._extract_text(uploaded_file)
-                cleaned_text = clean_text(raw_text)
-                if not cleaned_text:
+                if not raw_text.strip():
                     errors.append(f"{uploaded_file.name} is empty after text extraction.")
                     continue
 
-                chunks = split_text_into_chunks(cleaned_text, chunk_size=500, overlap=100)
+                chunks = split_text_into_chunks(raw_text, chunk_size=500, overlap=100)
                 if not chunks:
                     errors.append(f"{uploaded_file.name} could not be split into chunks.")
                     continue
@@ -85,15 +85,20 @@ class RagPipeline:
                 ]
                 all_embeddings.append(embeddings)
                 all_records.extend(chunk_records)
+                seen_hashes.add(file_hash)
                 documents.append({"name": uploaded_file.name, "chunks": len(chunks)})
-            except ValueError as exc:
+            except Exception as exc:
                 errors.append(f"{uploaded_file.name}: {exc}")
 
         indexed_chunks = 0
         if all_embeddings:
-            stacked_embeddings = np.vstack(all_embeddings)
-            self.vector_store.add(stacked_embeddings, all_records)
-            indexed_chunks = len(all_records)
+            try:
+                stacked_embeddings = np.vstack(all_embeddings)
+                self.vector_store.add(stacked_embeddings, all_records)
+                indexed_chunks = len(all_records)
+            except Exception as exc:
+                errors.append(f"Could not save indexed documents: {exc}")
+                documents = []
 
         stats = self.vector_store.stats()
         return {

@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,7 +26,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="AI-Assisted RAG Document Reader API",
-    description="FastAPI Backend powered by ChromaDB, SentenceTransformers, and Google Gemini 2.0 Flash",
+    description="FastAPI Backend powered by ChromaDB, SentenceTransformers, and local Ollama",
     version="2.0.0",
     lifespan=lifespan
 )
@@ -33,8 +34,10 @@ app = FastAPI(
 # Enable CORS for React frontend (Vite default port 5173 / localhost)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[origin.strip() for origin in os.getenv(
+        "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",") if origin.strip()],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )

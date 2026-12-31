@@ -8,7 +8,7 @@ class TextChunker:
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
             separators=["\n\n", "\n", ". ", " ", ""],
-            keep_separator=True
+            keep_separator="end"
         )
 
     def split_text(self, text: str) -> List[str]:

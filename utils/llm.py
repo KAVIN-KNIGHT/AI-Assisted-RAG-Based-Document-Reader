@@ -1,19 +1,15 @@
 from __future__ import annotations
 
+import json
 import os
+from http.client import HTTPException as HTTPClientException
 from dataclasses import dataclass
-from functools import lru_cache
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 
-DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
-FALLBACK_GEMINI_MODELS = (
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-flash-latest",
-    "gemini-1.5-pro-latest",
-    "gemini-1.5-flash",
-    "gemini-1.5-pro",
-)
+DEFAULT_OLLAMA_MODEL = "llama3"
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
 
 
 @dataclass(slots=True)
@@ -30,69 +26,38 @@ def _build_prompt(question: str, context_chunks: list[str]) -> str:
     )
 
 
-def _normalize_gemini_error(exc: Exception) -> ValueError:
-    message = str(exc)
-    lowered = message.lower()
-
-    if "quota" in lowered or "429" in lowered or "resourceexhausted" in lowered:
-        return ValueError(
-            "Gemini quota was exceeded for this API key/model. Check billing or switch to a key/project with available quota."
-        )
-
-    if "api key not valid" in lowered or "permission" in lowered or "unauthorized" in lowered:
-        return ValueError("Gemini API key is invalid or does not have permission to use the selected model.")
-
-    return ValueError(f"Gemini request failed: {message}")
-
-
-@lru_cache(maxsize=8)
-def _resolve_model_name(api_key: str, preferred_model: str | None) -> str:
-    import google.generativeai as genai
-
-    genai.configure(api_key=api_key)
-    available_models = [
-        model.name.removeprefix("models/")
-        for model in genai.list_models()
-        if "generateContent" in getattr(model, "supported_generation_methods", [])
-    ]
-
-    candidates: list[str] = []
-    if preferred_model:
-        candidates.append(preferred_model)
-    candidates.extend(model for model in FALLBACK_GEMINI_MODELS if model not in candidates)
-
-    for candidate in candidates:
-        if candidate in available_models:
-            return candidate
-
-    if available_models:
-        return available_models[0]
-
-    raise ValueError("No Gemini models with generateContent support are available for this API key.")
-
-
-def _call_gemini(prompt: str, api_key: str, preferred_model: str | None) -> str:
-    import google.generativeai as genai
-
+def generate_answer(question: str, context_chunks: list[str]) -> LlmResponse:
+    model = os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
+    base_url = os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL).strip().rstrip("/") or DEFAULT_OLLAMA_URL
     try:
-        model_name = _resolve_model_name(api_key, preferred_model)
-        model = genai.GenerativeModel(model_name)
-        response = model.generate_content(prompt)
-        return getattr(response, "text", "").strip()
-    except Exception as exc:
-        raise _normalize_gemini_error(exc) from exc
-
-
-def generate_answer(
-    question: str,
-    context_chunks: list[str],
-) -> LlmResponse:
-    prompt = _build_prompt(question, context_chunks)
-
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise ValueError("Missing GEMINI_API_KEY. Add it to the .env file in the project folder.")
-
-    preferred_model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or None
-    answer = _call_gemini(prompt, api_key, preferred_model)
-    return LlmResponse(answer=answer or "No answer was returned by Gemini.")
+        timeout = max(1, int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "300")))
+        max_tokens = max(1, int(os.getenv("OLLAMA_MAX_TOKENS", "512")))
+    except ValueError:
+        timeout, max_tokens = 300, 512
+    payload = json.dumps({
+        "model": model,
+        "prompt": _build_prompt(question, context_chunks),
+        "stream": False,
+        "options": {"temperature": 0.2, "num_predict": max_tokens},
+    }).encode("utf-8")
+    request = Request(
+        f"{base_url}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            answer = json.load(response).get("response", "").strip()
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise ValueError(f"Ollama request failed for model '{model}': {detail}") from exc
+    except TimeoutError as exc:
+        raise ValueError(f"Ollama did not finish within {timeout} seconds.") from exc
+    except (URLError, OSError) as exc:
+        if isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise ValueError(f"Ollama did not finish within {timeout} seconds.") from exc
+        raise ValueError(f"Cannot connect to Ollama at {base_url}. Start Ollama with 'ollama serve'.") from exc
+    except (ValueError, HTTPClientException) as exc:
+        raise ValueError("Ollama returned an invalid response.") from exc
+    return LlmResponse(answer=answer or "No answer was returned by Ollama.")
